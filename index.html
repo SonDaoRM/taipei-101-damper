@@ -1,0 +1,887 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>
+<script>
+/* ============================================================
+   Colorfigures core: projection, shapes, shading, ink, labels, page shell.
+   A figure page includes this file (scripts/build.py inlines it), then calls mountFigure({...}).
+   See SKILL.md for the drawing contract and conventions.
+   One fixed view (front-left-top) and one fixed light (from above, behind the viewer's right shoulder: the front is lit,
+   the left side is in shade, and cast shadows fall toward the lower left of the screen).
+   ============================================================ */
+
+/* ---------- palettes ---------- */
+const PALS = {
+  mustard: { l:'#f4b829', m:'#d49c1f', d:'#4e4a18' },
+  tomato:  { l:'#ef6a4c', m:'#cf5038', d:'#4a2219' },
+  mint:    { l:'#93d3b0', m:'#71b693', d:'#1f4034' },
+  cobalt:  { l:'#76a0e2', m:'#5a82c6', d:'#1c2948' },
+  blush:   { l:'#f3a6bb', m:'#d8869c', d:'#4b2430' },
+};
+const METAL   = { l:'#eef0f0', m:'#c6ccce', d:'#8f989b' };
+const CLEAR   = { l:'#e4f2f4', m:'#c4dfe4', d:'#97b9c0' };
+const CERAMIC = { l:'#fbfaf3', m:'#e3e0d2', d:'#bdb8a6' };
+const DARK    = { l:'#55504a', m:'#3d3935', d:'#272421' };
+const INK = '#231e16';
+const SHADOW = '#41538f';
+
+/* ---------- projection (x = depth toward viewer-right, y = toward viewer-left, z = up) ---------- */
+const C = Math.cos(Math.PI/6), S = Math.sin(Math.PI/6);
+let OX = 0, OY = 0;
+/* VIEW turns the object in 90° steps about a vertical axis through its centre (RC):
+   0 = front (+x) and left (+y) faces toward the viewer, 1 = turned once (the +y side becomes the front)…
+   Figures keep modelling in their own coordinates; P / Dv / vis / tone / depthOf all apply the turn. */
+let VIEW = 0, RC = [0, 0];
+const VIEW_NAMES = ['front', 'left side', 'back', 'right side'];
+const TURNS = [0, 2];                 // the views the UI offers: front and back (figures still draw correctly in all four)
+const rotV = ([x,y,z]) => { switch (VIEW & 3){ case 1: return [y,-x,z]; case 2: return [-x,-y,z]; case 3: return [-y,x,z]; default: return [x,y,z]; } };
+const rotXY = (x,y) => { const r = rotV([x-RC[0], y-RC[1], 0]); return [r[0]+RC[0], r[1]+RC[1]]; };
+const P0 = (x,y,z) => [(x-y)*C + OX, (x+y)*S - z + OY];                       // raw iso, no turn
+const P  = (x,y,z) => { const [a,b] = rotXY(x,y); return [(a-b)*C + OX, (a+b)*S - z + OY]; };
+const Dv = (x,y,z) => { const [a,b,c] = rotV([x,y,z]); return [(a-b)*C, (a+b)*S - c]; };
+// distance toward the viewer in the current view: draw parts with smaller depth first
+const depthOf = p => { const [a,b] = rotXY(p[0],p[1]); return a + b + p[2]; };
+// sort [{at:[x,y,z], svg}] back-to-front for the current view and join
+const byDepth = parts => parts.filter(Boolean).sort((p,q) => depthOf(p.at) - depthOf(q.at)).map(p => p.svg).join('');
+const f  = v => v.toFixed(1);
+const pd = (pts, close=true) => 'M' + pts.map(p => { const q = P(p[0],p[1],p[2]); return f(q[0])+' '+f(q[1]); }).join('L') + (close ? 'Z' : '');
+const sp = pts => 'M' + pts.map(q => f(q[0])+' '+f(q[1])).join('L') + 'Z';
+
+/* ---------- 2D shapes in a plane's (u,v) coords (v up), mapped to 3D by a plane ---------- */
+const arcUV  = (cu,cv,r,a0,a1,n=7) => { const o=[]; for (let i=0;i<=n;i++){ const a=(a0+(a1-a0)*i/n)*Math.PI/180; o.push([cu+r*Math.cos(a), cv+r*Math.sin(a)]); } return o; };
+const rrUV   = (u0,v0,u1,v1,r,n=7) => r <= 0 ? rectUV(u0,v0,u1,v1) : [...arcUV(u1-r,v0+r,r,-90,0,n), ...arcUV(u1-r,v1-r,r,0,90,n), ...arcUV(u0+r,v1-r,r,90,180,n), ...arcUV(u0+r,v0+r,r,180,270,n)];
+const rectUV = (u0,v0,u1,v1) => [[u0,v0],[u1,v0],[u1,v1],[u0,v1]];
+const ellUV  = (cu,cv,ru,rv,n=24) => Array.from({length:n}, (_,i) => { const a=i/n*2*Math.PI; return [cu+ru*Math.cos(a), cv+rv*Math.sin(a)]; });
+const PX = x => ([u,v]) => [x,u,v];      // front-facing plane x = const   (u = y, v = z)
+const PY = y => ([u,v]) => [u,y,v];      // side plane y = const           (u = x, v = z)
+const PZ = z => ([u,v]) => [u,v,z];      // horizontal plane z = const     (u = x, v = y)
+const on = (plane, uv) => uv.map(plane);
+
+/* ---------- vectors + shading ---------- */
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]], dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm=a=>{ const l=Math.hypot(...a)||1; return a.map(v=>v/l); };
+const avg=ps=>ps.reduce((s,p)=>[s[0]+p[0]/ps.length,s[1]+p[1]/ps.length,s[2]+p[2]/ps.length],[0,0,0]);
+const vis = n => { const r = rotV(n); return r[0]+r[1]+r[2] > 1e-6; };   // viewer looks from (+1,+1,+1) after the turn
+const facing = vis;                                                       // readable alias: is this face toward the viewer?
+const SHADOW_K = 0.85, AZ_MIN = 20, AZ_MAX = 160;
+// cast shadows are drawn shorter than the shading light implies (0.45 × height instead of 0.85 ×): long shadows of tall
+// parts on thin supports (a lamp shade, a fan head) land far from the object and read as separate blobs
+const SHADOW_LEN = 0.45;
+let L = [0,0,1], SH = [0,0];
+function setLight(deg){ const a=deg*Math.PI/180; SH=[SHADOW_K*Math.cos(a), SHADOW_K*Math.sin(a)]; L=norm([-SH[0],-SH[1],1]); }
+const LIN = norm([.6,.2,1]);                       // fixed light for interiors / small props
+const tone  = (n,m) => { const d=dot(rotV(n),L);   return d>-.15 ? m.l : d>-.45 ? m.m : m.d; };   // exterior, follows the sun
+const toneI = (n,m) => { const d=dot(rotV(n),LIN); return d>.6 ? m.l : d>.05 ? m.m : m.d; };      // interior / props
+const mix = (a,b,t) => '#' + [1,3,5].map(i => Math.round(parseInt(a.substr(i,2),16)*(1-t) + parseInt(b.substr(i,2),16)*t).toString(16).padStart(2,'0')).join('');
+const matOf = hex => ({ l:hex, m:mix(hex,'#000000',.16), d:mix(hex,'#000000',.42) });
+const ease = t => t<.5 ? 2*t*t : 1-Math.pow(-2*t+2,2)/2;
+
+/* ---------- drawing primitives (all return SVG strings) ---------- */
+const ink   = (d,w=1.0) => `<path d="${d}" fill="none" stroke="${INK}" stroke-width="${w}" stroke-linejoin="round" stroke-linecap="round"/>`;
+const fill  = (d,c,extra='') => `<path d="${d}" fill="${c}" ${extra}/>`;
+const face  = (d,c) => `<path d="${d}" fill="${c}" stroke="${c}" stroke-width=".7" stroke-linejoin="round"/>`;
+const shape = (pts,c,w=.9) => fill(pd(pts),c) + (w ? ink(pd(pts),w) : '');
+const line  = (pts,w=.9) => ink(pd(pts,false),w);
+// Loft between two rings of equal length (closed). colour(n) picks each strip's fill; flip = seen from inside.
+function loft(A, B, colour, flip=false){
+  const n=A.length, cen=avg(A.concat(B)); let s='';
+  for (let i=0;i<n;i++){
+    const a0=A[i], a1=A[(i+1)%n], b1=B[(i+1)%n], b0=B[i];
+    let nr = norm(cross(sub(a1,a0), sub(b0,a0)));
+    if (!isFinite(nr[0])) continue;
+    if (dot(nr, sub(avg([a0,a1,b1,b0]), cen)) < 0) nr = nr.map(v=>-v);
+    if (flip) nr = nr.map(v=>-v);
+    if (vis(nr)) s += face(pd([a0,a1,b1,b0]), colour(nr));
+  }
+  return s;
+}
+function hull(pts){
+  pts = pts.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  const cr=(o,a,b)=>(a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0]); const lo=[], up=[];
+  for (const p of pts){ while(lo.length>=2 && cr(lo[lo.length-2],lo[lo.length-1],p)<=0) lo.pop(); lo.push(p); }
+  for (const p of pts.reverse()){ while(up.length>=2 && cr(up[up.length-2],up[up.length-1],p)<=0) up.pop(); up.push(p); }
+  lo.pop(); up.pop(); return lo.concat(up);
+}
+// Silhouette ink, weighted by how thick the part is on screen (like a hand inker): the w you pass is the most it gets.
+// Thickness = 2 × area / perimeter of the outline (a rod's diameter, about half a box's width), as a share of the
+// frame width. A long thin rod, a handle or a knob stays light (~1–1.5); a grinder, kettle or machine body gets the
+// heavy ~2.4–2.8. Thin parts stay thin and parts keep air between them.
+const hullInk = (pts3, w=1.4) => { const h = hull(pts3.map(p=>P(...p))); let a = 0, per = 0;
+  for (let i = 0; i < h.length; i++){ const p = h[i], q = h[(i+1) % h.length]; a += p[0]*q[1] - q[0]*p[1]; per += Math.hypot(q[0]-p[0], q[1]-p[1]); }
+  const thick = per ? Math.abs(a) / per / (INK_K * INK_REF_VB) : 0;
+  return ink(sp(h), Math.min(w, .9 + 20*thick)); };
+// Axis-aligned box: three visible faces, shaded, each outlined. shade = tone (sunlit) or toneI (interior).
+function box(x0,y0,z0,x1,y1,z1,m,shade=toneI,w=.9){
+  // all six faces, drawn only when they face the viewer (sides first, then top) — correct in every VIEW
+  const F = [
+    [[0,1,0],  [[x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1]]],
+    [[1,0,0],  [[x1,y0,z0],[x1,y1,z0],[x1,y1,z1],[x1,y0,z1]]],
+    [[0,-1,0], [[x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1]]],
+    [[-1,0,0], [[x0,y0,z0],[x0,y1,z0],[x0,y1,z1],[x0,y0,z1]]],
+    [[0,0,1],  [[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]]] ];
+  return F.filter(([n]) => vis(n)).map(([n,q]) => shape(q, shade(n,m), w)).join('');
+}
+// Rounded-profile extrusion: profile (u=y, v=z) swept along x from x0 to x1. Body of most machines.
+function extrude(profileUV, x0, x1, m, shade=tone){ return loft(on(PX(x0),profileUV), on(PX(x1),profileUV), n=>shade(n,m)); }
+// Vertical cylinder (axis z) centred (x,y), radius r from z0 to z1, with top cap.
+function cyl(x,y,z0,z1,r,m,shade=toneI,w=1.2,n=24){
+  const A=on(PZ(z0),ellUV(x,y,r,r,n)), B=on(PZ(z1),ellUV(x,y,r,r,n));
+  return loft(A,B,nr=>shade(nr,m)) + fill(pd(B),shade([0,0,1],m)) + hullInk([...A,...B],w) + ink(pd(B),w*.8);
+}
+// Cylinder lying along x (e.g. a knob or dial sticking out of a front face): centred (y,z), from x0 to x1.
+function cylX(x0,x1,y,z,r,m,shade=toneI,w=1.1,n=20){
+  const A=on(PX(x0),ellUV(y,z,r,r,n)), B=on(PX(x1),ellUV(y,z,r,r,n));
+  // cap on whichever end faces the viewer (the +x end in VIEW 0)
+  const capB = vis([1,0,0]), cap = capB ? B : A, cn = capB ? [1,0,0] : [-1,0,0];
+  return loft(A,B,nr=>shade(nr,m)) + (vis(cn) ? fill(pd(cap),shade(cn,m)) : '') + hullInk([...A,...B],w) + (vis(cn) ? ink(pd(cap),w*.8) : '');
+}
+// Cylinder between any two 3D points a and b (a lamp arm, a rod, a pipe at an angle, a handle bar), radius r.
+// The end facing the viewer gets a cap. For a tapered part (a cone, a lamp shade) pass r1 for the radius at b.
+function rod(a, b, r, m, shade=toneI, w=1, r1=r, n=16){
+  const d = norm(sub(b, a)), u = norm(cross(d, Math.abs(d[2]) < .9 ? [0,0,1] : [1,0,0])), v = cross(d, u);
+  const ring = (p, rr) => Array.from({length:n}, (_,i) => { const t = i/n*2*Math.PI, c = Math.cos(t)*rr, s2 = Math.sin(t)*rr;
+    return [p[0] + u[0]*c + v[0]*s2, p[1] + u[1]*c + v[1]*s2, p[2] + u[2]*c + v[2]*s2]; });
+  const A = ring(a, r), B = ring(b, r1), capB = vis(d), cap = capB ? B : A, cn = capB ? d : d.map(x => -x);
+  return loft(A, B, nr => shade(nr, m)) + (Math.max(r, r1) > 0 ? fill(pd(cap), shade(cn, m)) + ink(pd(cap), w*.8) : '') + hullInk([...A, ...B], w);
+}
+// Text lying flat on a front plane x = const, centred at (y,z) baseline; reads left-to-right on screen.
+const txM = (o, U, V) => `matrix(${U[0].toFixed(4)} ${U[1].toFixed(4)} ${V[0].toFixed(4)} ${V[1].toFixed(4)} ${f(o[0])} ${f(o[1])})`;
+const tx = (x,y,z,str,size,col=INK,weight=700) => { const o=P(x,y,z);
+  return `<text transform="${txM(o, Dv(0,-1,0), Dv(0,0,-1))}" font-size="${size}" fill="${col}" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-weight="${weight}" letter-spacing=".04em">${str}</text>`; };
+// Text on a side plane y = const, centred at (x,z).
+const txY = (x,y,z,str,size,col=INK,weight=700) => { const o=P(x,y,z);
+  return `<text transform="${txM(o, Dv(1,0,0), Dv(0,0,-1))}" font-size="${size}" fill="${col}" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-weight="${weight}" letter-spacing=".04em">${str}</text>`; };
+// Cast shadow of a set of 3D points (any outline of the object), pushed along the light onto z = 0.
+// the light stays put relative to the viewer, so the shadow is cast in turned coordinates
+// z0: the surface it falls on (a board, a counter); clip it to that surface with clipTo(...) if it could spill off.
+// clip: the 3D outline of the surface it falls on (e.g. boardTop(...)), so it can't spill over the edge.
+const castShadow = (pts3, z0=0, clip=null) => { const k = SHADOW_LEN / SHADOW_K;
+  const s = fill(sp(hull(pts3.map(([x,y,z]) => { const [a,b] = rotXY(x,y); return P0(a+(z-z0)*SH[0]*k, b+(z-z0)*SH[1]*k, z0); }))), SHADOW);
+  return clip ? clipTo(clip, s) : s; };
+// A board for the object to stand on (a tray, a desk top, a counter): a rounded slab from (x0,y0) to (x1,y1), h thick.
+// Draw it first; then castShadow(points, h, boardTop(x0,y0,x1,y1,h,r)) so shadows lie on it and stop at its edge.
+const BOARD = { l:'#e6e1d4', m:'#cfc8b8', d:'#aaa293' }, WOOD = { l:'#d9a86c', m:'#bf8a4f', d:'#8e6236' };
+const boardTop = (x0,y0,x1,y1,h=3,r=5) => on(PZ(h), rrUV(x0,y0,x1,y1,r));
+function board(x0,y0,x1,y1,h=3,r=5,m=BOARD){
+  const A = on(PZ(0), rrUV(x0,y0,x1,y1,r)), B = boardTop(x0,y0,x1,y1,h,r);
+  return loft(A, B, n => toneI(n, m)) + fill(pd(B), m.l) + ink(pd(B), 1) + hullInk([...A, ...B], 1.8);
+}
+// Group helpers: clickable target, clip to an opening.
+const act  = (name, inner, data='') => `<g data-act="${name}" ${data}>${inner}</g>`;
+let _clipN = 0;
+// Part label (for "how does it work" figures): a cream pill with a leader line to a 3D point on the part.
+// dx, dy = where the pill sits, in screen units at the reference zoom (they scale with the figure like stroke widths).
+// on = that part is working right now (the pill turns the accent colour). Labels can be hidden with the Labels switch.
+function tag(p3, dx, dy, text, on=false){
+  const k = INK_K, [X,Y] = P(...p3), fs = 8.6*k, w = text.length*fs*.62 + fs*1.5, h = fs*1.8, cx = X + dx*k, cy = Y + dy*k;
+  return `<g class="tag${on ? ' on' : ''}"><path d="M${f(X)} ${f(Y)}L${f(cx)} ${f(cy)}" fill="none" stroke="${INK}" stroke-width="1"/>`
+    + `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(1.3*k)}" fill="${INK}"/>`
+    + `<rect x="${f(cx-w/2)}" y="${f(cy-h/2)}" width="${f(w)}" height="${f(h)}" rx="${f(h/2)}" fill="${on ? 'var(--accent,#f4b829)' : '#fff4d6'}" stroke="${INK}" stroke-width="1.2"/>`
+    + `<text x="${f(cx)}" y="${f(cy+fs*.36)}" font-size="${f(fs)}" text-anchor="middle" font-family="ui-monospace,Menlo,monospace" font-weight="800" letter-spacing=".04em" fill="${INK}">${text}</text></g>`;
+}
+const clipTo = (pts3, inner) => { const id = 'k' + (++_clipN); return `<clipPath id="${id}"><path d="${pd(pts3)}"/></clipPath><g clip-path="url(#${id})">${inner}</g>`; };
+
+/* ---------- constant on-screen line weight ----------
+   Stroke widths are written in model units, and each figure is zoomed to fill the frame, so a small
+   object would get fat lines. INK_K rescales every stroke-width (and the wobble/grain filter) so all
+   figures match the reference zoom of the booth / vending machine (viewBox ≈ 585 units wide). */
+const INK_REF_VB = 585;
+let INK_K = 1;
+const inkScale = svg => INK_K === 1 ? svg : svg.replace(/stroke-width="([\d.]+)"/g, (_, w) => `stroke-width="${(+w * INK_K).toFixed(2)}"`);
+
+/* ---------- page shell ---------- */
+const CORE_CSS = `
+  :root{--paper:#f2efe7;--ink:#231e16;--muted:#857d6e;--rule:#ddd6c8}
+  *{box-sizing:border-box} html,body{margin:0;height:100%}
+  body{background-color:var(--paper);
+    background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='320' height='320'><filter id='p'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 .42  0 0 0 0 .39  0 0 0 0 .33  .16 0 0 0 0'/></filter><rect width='100%' height='100%' filter='url(%23p)'/></svg>");
+    overflow-x:hidden;color:var(--ink);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;display:flex;flex-direction:column;align-items:center;padding:24px 16px 32px}
+  header{width:100%;max-width:760px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+  header h1{font-size:13px;font-weight:600;margin:0;letter-spacing:.02em} header span{color:var(--muted)}
+  #fig{width:100%;max-width:760px;height:auto;display:block;margin:4px 0 8px;user-select:none;overflow:visible}
+  #fig [data-act]{cursor:pointer}
+  #readout, .idea{display:none}   /* status line + big idea are off: the buttons and motion tell the story */
+  .idea{width:100%;max-width:760px;margin:-6px 0 16px;font-size:12.5px;line-height:1.5;text-align:center;color:var(--ink)}
+  .idea strong{letter-spacing:.12em;text-transform:uppercase;font-size:11px;margin-right:8px}
+  #readout{position:relative;min-height:1.4em;letter-spacing:.08em;text-transform:uppercase;margin-bottom:14px;text-align:center;text-shadow:0 0 3px var(--paper),0 0 6px var(--paper),0 0 10px var(--paper)}
+  .stage{position:relative;width:100%;max-width:760px}
+  .actions{position:absolute;top:4px;left:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px;z-index:2;max-width:220px}
+  .actions .cap{color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin:0 0 2px}
+  html.nolabels #fig .tag{display:none}
+  .ctl[hidden]{display:none}
+  /* ui.flash(text): a short note under the buttons ("the can is empty — refill it"); the status line itself stays hidden */
+  .toast{position:absolute;left:0;z-index:3;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;background:var(--paper);
+    border:1.5px solid var(--ink);border-radius:8px;padding:4px 9px;box-shadow:2px 2px 0 var(--ink);opacity:0;transition:opacity .2s;pointer-events:none;max-width:240px}
+  .toast.show{opacity:1}
+  .made-with{width:100%;max-width:760px;margin-top:18px;text-align:right;font-size:11px;letter-spacing:.1em;text-transform:uppercase}
+  .made-with a{color:var(--muted);text-decoration:none} .made-with a:hover{color:var(--ink)}
+  .stats{position:absolute;top:4px;right:0;display:flex;flex-direction:column;align-items:flex-end;gap:10px;z-index:2;text-align:right}
+  .stat .k{font-size:11px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+  .stat .v{font-size:34px;font-weight:800;line-height:1.05;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--ink)}
+  .stat.small .v{font-size:20px}
+  .stat .v.bump{animation:bump .35s ease-out}
+  @keyframes bump{0%{transform:scale(1.18)}100%{transform:none}}
+  .stepwrap{position:relative;display:flex;align-items:center;gap:8px}
+  .act{font:inherit;color:var(--ink);background:var(--paper);border:1.5px solid var(--ink);border-radius:999px;padding:5px 14px;cursor:pointer;white-space:nowrap}
+  .act:hover{background:color-mix(in srgb,var(--paper) 92%,var(--ink))}
+  .act .car{margin-left:6px;font-size:10px}
+  .act:focus-visible{outline:2px solid var(--ink);outline-offset:3px}
+  .chips{display:none;flex-wrap:wrap;gap:6px;background:var(--paper);border:2px solid var(--ink);border-radius:12px;box-shadow:3px 3px 0 var(--ink);
+    padding:8px;width:max-content;max-width:min(300px,62vw);position:absolute;left:calc(100% + 10px);top:-4px;z-index:3}
+  .stepwrap.open .chips{display:flex}
+  .chip{white-space:nowrap;font:inherit;font-size:11.5px;font-weight:700;color:var(--ink);background:var(--paper);border:1.5px solid var(--ink);border-radius:8px;padding:4px 8px;cursor:pointer;box-shadow:2px 2px 0 var(--ink)}
+  .chip:hover{background:var(--accent,#f4b829);transform:translate(-1px,-1px)}
+  .chip.current{background:var(--ink);color:var(--paper)} .chip.current:hover{background:var(--ink);transform:none}
+  .chip.off{opacity:.45} .chip.off:hover{transform:none;background:var(--paper)}
+  
+  @media (max-width:560px){body{padding:14px 12px 24px}header span,.actions .cap{display:none}.actions{flex-direction:row;flex-wrap:wrap;gap:6px}.act{font-size:12px;padding:4px 11px}.stats{position:static;flex-direction:row;justify-content:flex-end;gap:18px;margin-bottom:4px}.actions{position:static;max-width:none;margin:6px 0 4px}.chips{left:0;top:calc(100% + 8px)}}
+  .controls{width:100%;max-width:760px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px 28px;border-top:1px solid var(--rule);padding-top:16px}
+  .ctl{display:flex;flex-direction:column;gap:6px}
+  .ctl label{color:var(--muted);font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+  input[type=range]{width:100%;accent-color:var(--ink)}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  button{font:inherit;color:var(--ink);background:transparent;border:1.5px solid var(--ink);border-radius:999px;padding:5px 14px;cursor:pointer}
+  button:hover{background:#0000000d}
+  .sw{width:26px;height:26px;padding:0;border-radius:50%} .sw[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:2px}`;
+
+const filterFor = k => `<filter id="hand" x="-3%" y="-3%" width="106%" height="106%" color-interpolation-filters="sRGB">
+  <feTurbulence type="fractalNoise" baseFrequency="${(0.045/k).toFixed(4)}" numOctaves="2" seed="4" result="warp"/>
+  <feDisplacementMap id="wob" in="SourceGraphic" in2="warp" scale="${(2.4*k).toFixed(2)}" xChannelSelector="R" yChannelSelector="G" result="wob"/>
+  <feTurbulence type="fractalNoise" baseFrequency="${(0.9/k).toFixed(4)}" numOctaves="3" seed="11" result="n1"/>
+  <feColorMatrix in="n1" type="matrix" values=".3 0 0 0 .84  .3 0 0 0 .84  .3 0 0 0 .84  0 0 0 0 1" result="grain"/>
+  <feTurbulence type="fractalNoise" baseFrequency="${(0.012/k).toFixed(4)}" numOctaves="2" seed="7" result="n2"/>
+  <feColorMatrix in="n2" type="matrix" values=".3 0 0 0 .85  .3 0 0 0 .85  .3 0 0 0 .85  0 0 0 0 1" result="blot"/>
+  <feBlend in="wob" in2="grain" mode="multiply" result="g1"/><feBlend in="g1" in2="blot" mode="multiply" result="g2"/>
+  <feComposite in="g2" in2="wob" operator="in"/></filter>`;
+
+/* mountFigure({
+     fig:'03', title:'Photo booth', hint:'click the curtain…',
+     size:[W,D,H],                 // bounding box, used to frame the view (shadow range included)
+     palette:'mustard',            // default PALS key
+     state:{...},                  // figure state (st.pal is built in)
+     scene: (st, m) => svgString,  // m = current palette {l,m,d}
+     readout: st => 'text',        // status line under the figure
+     buttons: [{label, onClick(st, ui)}      // listed in the order the user should do them
+               | {label, choices: st => [{label, onClick(st,ui), current?, disabled?, why?}]}],   // opens a picker
+     stats: st => [{label, value, small?}],   // optional: big numbers top-right (credit, change, score)
+     credit: false,                // optional: hide the small "Made with Colorfigures" link
+     acts: { name(st, el, ui){} },  // clicks on act(name, …) groups; el has dataset
+     params(st, q){}               // optional: read URLSearchParams for screenshot states
+   })  -> ui = { st, render, animate(stepFn), flash(text,ms) }
+   animate(step): calls step(dt seconds) every frame and re-renders until step returns false. */
+addEventListener('error', e => { document.documentElement.dataset.errors = (document.documentElement.dataset.errors || '') + ' ' + e.message + ';'; });
+function mountFigure(cfg){
+  document.title = cfg.title;
+  const style = document.createElement('style'); style.textContent = CORE_CSS; document.head.appendChild(style);
+  document.body.innerHTML = `
+    <header><h1>Fig. ${cfg.fig} — ${cfg.title}</h1><span>${cfg.hint || ''}</span></header>
+    <div class="stage">
+      ${cfg.buttons && cfg.buttons.length ? `<div class="actions" id="btns"><div class="cap">${cfg.buttonsLabel || 'Try it'}</div></div>` : ''}
+      ${cfg.stats ? '<div class="stats" id="stats"></div>' : ''}
+      <div class="toast" id="toast" role="status"></div>
+      <svg id="fig" role="img" aria-label="${cfg.title}"><defs id="fdefs"></defs><g id="art" filter="url(#hand)"></g></svg>
+    </div>
+    <div id="readout"></div>
+    ${cfg.idea ? `<p class="idea"><strong>The big idea</strong>${cfg.idea}</p>` : ''}
+    <div class="controls">
+      <div class="ctl"><label for="wb">Hand-drawn wobble</label><input id="wb" type="range" min="0" max="7" step="0.1" value="2.4"></div>
+      <div class="ctl"><label>Colour</label><div class="row" id="pals"></div></div>
+      <div class="ctl" id="lblctl" hidden><label>Labels</label><div class="row"><button id="lbl" aria-pressed="true">On</button></div></div>
+    </div>
+    ${cfg.credit === false ? '' : '<footer class="made-with">Developed by SonDaoVT, PhD</footer>'}`;
+  const st = cfg.state || {};            // kept as the same object, so a figure may hold on to it
+  if (!st.pal) st.pal = cfg.palette || 'mustard';
+  if (st.az == null) st.az = 105;
+  const q = new URLSearchParams(location.search);
+  if (PALS[q.get('pal')]) st.pal = q.get('pal');
+  if (cfg.params) cfg.params(st, q);
+
+  // frame on the object itself: centred, filling ~60% of the width / ~78% of the height of a 4:3 view.
+  // The cast shadow is allowed to spill outside the frame (svg overflow is visible).
+  const [W,D,H] = cfg.size, pts = [];
+  OX = OY = 0; RC = cfg.center || [W/2, D/2];
+  VIEW = 0;
+  for (const x of [0,W]) for (const y of [0,D]) for (const z of [0,H]) pts.push(P(x,y,z));
+  const xs=pts.map(p=>p[0]), ys=pts.map(p=>p[1]);
+  const bw = Math.max(...xs)-Math.min(...xs), bh = Math.max(...ys)-Math.min(...ys);
+  // the object fills ~74% of the width / ~88% of the height, nudged right of centre so the buttons (top left) stay clear
+  const vbW = Math.max(bw/.74, bh/.88/.75), vbH = vbW*.75;
+  OX = (vbW-bw)/2 + vbW*.06 - Math.min(...xs); OY = vbH*.04 - Math.min(...ys);   // sit a little high: shadows fall downward
+  const svg = document.getElementById('fig');
+  svg.setAttribute('viewBox', `0 0 ${f(vbW)} ${f(vbH)}`);
+  INK_K = vbW / INK_REF_VB;
+  document.getElementById('fdefs').innerHTML = filterFor(INK_K);
+
+  const art = document.getElementById('art'), readout = document.getElementById('readout');
+  const ui = { st };
+  ui.render = () => { _clipN = 0; document.documentElement.style.setProperty('--accent', PALS[st.pal].l); art.innerHTML = inkScale(cfg.scene(st, PALS[st.pal])); if (!ui._flash) readout.textContent = cfg.readout ? cfg.readout(st) : ''; if (ui.drawStats) ui.drawStats(); };
+  // big numbers in the top-right corner (credit, change, score…); a value that changes gets a little bump
+  const statsEl = document.getElementById('stats'), prevStats = {};
+  ui.drawStats = () => { if (!statsEl) return;
+    const list = cfg.stats(st).filter(Boolean), html = list.map(x => `<div class="stat${x.small ? ' small' : ''}"><div class="k">${x.label}</div><div class="v" data-k="${x.label}">${x.value}</div></div>`).join('');
+    if (statsEl._html !== html){ statsEl._html = html; statsEl.innerHTML = html;
+      statsEl.querySelectorAll('.v').forEach(v => { if (prevStats[v.dataset.k] != null && prevStats[v.dataset.k] !== v.textContent) v.classList.add('bump'); prevStats[v.dataset.k] = v.textContent; }); } };
+  let flashT = 0;
+  const toast = document.getElementById('toast');
+  ui.flash = (text, ms=1600) => { ui._flash = true; readout.textContent = text; toast.textContent = text;
+    toast.style.top = ((document.getElementById('btns') ? document.getElementById('btns').offsetTop + document.getElementById('btns').offsetHeight : 0) + 8) + 'px'; toast.classList.add('show');
+    clearTimeout(flashT); flashT = setTimeout(() => { ui._flash = false; toast.classList.remove('show'); ui.render(); }, ms); };
+  // animations run on a ~60 fps timer rather than requestAnimationFrame, so they also run in headless test shots
+  ui.animate = step => { let last = performance.now();
+    const loop = () => { const now = performance.now(), dt = Math.max(0, Math.min(.05,(now-last)/1000)); last = now; const more = step(dt) !== false; ui.render(); if (more) setTimeout(loop, 16); };
+    setTimeout(loop, 16); };
+
+  // clickable parts react on press, not on click: while something animates, the scene is redrawn every frame, so the
+  // element under the pointer is replaced between press and release and a 'click' would never fire
+  svg.addEventListener('pointerdown', e => { if (e.button) return; const a = e.target.closest('[data-act]'); if (!a || !cfg.acts || !cfg.acts[a.dataset.act]) return;
+    e.preventDefault(); cfg.acts[a.dataset.act](st, a, ui); ui.render(); });
+  const btns = document.getElementById('btns');
+  const stepEls = [];
+  if (btns) cfg.buttons.forEach((b, i) => {
+    const wrap = document.createElement('div'); wrap.className = 'stepwrap';
+    const el = document.createElement('button'); el.className = 'act';
+    el.innerHTML = `${b.label}${b.choices ? '<span class="car">▾</span>' : ''}`;
+    wrap.appendChild(el); btns.appendChild(wrap); stepEls.push(el);
+    if (!b.choices){ el.onclick = () => { closeChips(); b.onClick(st, ui); ui.render(); }; return; }
+    const chips = document.createElement('div'); chips.className = 'chips'; wrap.appendChild(chips);
+    el.onclick = e => { e.stopPropagation(); const open = !wrap.classList.contains('open'); closeChips();
+      if (!open) return;
+      chips.innerHTML = '';
+      // every choice stays clickable, so nothing silently ignores a press:
+      //   current:true  = the one in use (shown selected); a press just says so
+      //   disabled:true = not possible right now (shown faded); a press says why (c.why, or a generic note)
+      for (const c of b.choices(st)){ const ch = document.createElement('button'); ch.className = 'chip' + (c.current ? ' current' : c.disabled ? ' off' : ''); ch.textContent = c.label;
+        if (c.current) ch.setAttribute('aria-pressed', 'true');
+        ch.onclick = ev => { ev.stopPropagation(); closeChips();
+          if (c.current) return ui.flash(`${c.label} — already set`);
+          if (c.disabled) return ui.flash(c.why || `${c.label} isn't possible right now`);
+          c.onClick(st, ui); ui.render(); }; chips.appendChild(ch); }
+      wrap.classList.add('open'); };
+  });
+  function closeChips(){ document.querySelectorAll('.stepwrap.open').forEach(w => w.classList.remove('open')); }
+  document.addEventListener('click', closeChips);
+
+  document.getElementById('wb').oninput = e => document.getElementById('wob').setAttribute('scale', (e.target.value * INK_K).toFixed(2));
+  const pals = document.getElementById('pals');
+  for (const [k,p] of Object.entries(PALS)){
+    const b = document.createElement('button'); b.className='sw'; b.title=k; b.style.background=p.l; b.setAttribute('aria-pressed', k===st.pal);
+    b.onclick = () => { st.pal=k; [...pals.children].forEach(c=>c.setAttribute('aria-pressed', c===b)); ui.render(); };
+    pals.appendChild(b);
+  }
+  // labels: the switch appears when the figure draws any tag(); ?labels=0 starts with them hidden
+  const lblctl = document.getElementById('lblctl'), lbl = document.getElementById('lbl');
+  const setLabels = on => { document.documentElement.classList.toggle('nolabels', !on); lbl.textContent = on ? 'On' : 'Off'; lbl.setAttribute('aria-pressed', on); };
+  lbl.onclick = () => setLabels(document.documentElement.classList.contains('nolabels'));
+  if (q.get('labels') === '0') setLabels(false);
+  // testing: ?press=Label@ms,Label@ms clicks the buttons whose text starts with Label at those times after load
+  // (any order, repeats allowed); Label>Choice picks a choice from a picker button (?press=Speed>3@300).
+  // Script errors and unknown labels are recorded on <html data-errors="…">
+  window.__st = st;
+  const noteErr = m => { document.documentElement.dataset.errors = (document.documentElement.dataset.errors || '') + ' ' + m + ';'; };
+  const starts = (el, t) => el.textContent.trim().toLowerCase().startsWith(t.trim().toLowerCase());
+  if (q.has('press')) q.get('press').split(',').forEach(item => { const [what, ms] = item.split('@'), [label, choice] = what.split('>');
+    setTimeout(() => { const b = [...document.querySelectorAll('.act')].find(b => starts(b, label));
+      if (!b) return noteErr(`no button "${label}"`);
+      b.click(); if (choice == null) return;
+      const c = [...b.parentElement.querySelectorAll('.chip')].find(c => starts(c, choice));
+      if (c && !c.disabled) c.click(); else noteErr(`no choice "${choice}" in "${label}"`); }, +ms || 0); });
+  setLight(st.az); ui.render();
+  if (art.querySelector('.tag')) lblctl.hidden = false;
+  return ui;
+}
+
+</script>
+<script>
+/* ============================================================
+   Taipei 101 tuned mass damper — how a 660-tonne pendulum calms a 508 m tower.
+   x = depth (front face at +x), y = width (+y viewer-left), z = up. 1 unit ~ 4.6 m.
+   Facts (sources on the page): 660 t ball, 5.5 m dia, 41 steel plates; hung by 92 cables
+   between floors 87–92; 8 hydraulic viscous dampers; bumper ring caps swing at 150 cm;
+   fundamental period ~6.8 s (0.15 Hz); TMD cuts top-floor wind acceleration ~40%
+   (7.4 -> ~4.4 cm/s2); record swing 1 m in Typhoon Soudelor, Aug 2015.
+   ============================================================ */
+const CX = 42, CY = 42, HZ = 115;                 // tower centre, top of spire
+const OM = 2*Math.PI/2.2, LAG = 0.55;             // visual sway angular speed (time compressed), ball lag
+const BX = CX + 7, BY = CY + 4;                   // ball rest centre (nudged toward the viewer so it reads)
+const PIVOT_Z = 75.5, PEND_L = 14, BALL_R = 8;    // pendulum geometry
+const GOLD  = { l:'#f2c24e', m:'#d69e26', d:'#8a5f14' };
+const SLAB  = { l:'#b9c4bd', m:'#97a49c', d:'#5f6b64' };
+const RINGM = { l:'#8f989b', m:'#6a7377', d:'#454d51' };
+
+const ss = (a,b,t) => { const k = Math.min(1, Math.max(0, (t-a)/(b-a || 1e-9))); return k*k*(3-2*k); };
+
+/* ---------- dynamics: everything is a pure function of time + recorded events ---------- */
+function umix(st, t){                               // um = "undamped mix" (TMD locked off)
+  if (st.video) return ss(9.2, 9.9, t) - ss(11.6, 12.3, t);           // video: damper locked off for a 3 s compare
+  if (st.umAt == null) return st.umTarget || 0;
+  return (st.umFrom||0) + ((st.umTarget||0) - (st.umFrom||0)) * ss(st.umAt, st.umAt + .6, t);
+}
+function windEnv(st, t){
+  if (st.windAt == null) return 0;
+  return ss(st.windAt, st.windAt + 2, t) * (st.windOffAt == null ? 1 : 1 - ss(st.windOffAt, st.windOffAt + 2.5, t));
+}
+function dyn(st, t){                                                  // tower-top displacement, model units
+  let v = 0;
+  if (st.windAt != null) v += windEnv(st, t) * (9 + 7*umix(st, t)) * Math.sin(OM * (t - st.windAt));
+  if (st.quakeAt != null && t >= st.quakeAt){ const dq = t - st.quakeAt;
+    if (dq < 4.5) v += 8 * Math.exp(-1.6*dq) * Math.sin(2.6*OM*dq); }
+  return v;
+}
+const bend = (z, sway) => sway * Math.pow(Math.min(z, HZ)/HZ, 1.7);   // cantilever curve, displacement along y
+function ballRel(st, t){ return -(1 - umix(st, t)) * 1.45 * dyn(st, Math.max(0, t - LAG)); }
+
+/* ---------- geometry helpers ---------- */
+const sq = (z, w, dy, r=3) => on(PZ(z), rrUV(CX-w, CY-w+dy, CX+w, CY+w+dy, r));
+function moduleBody(z0, z1, w0, w1, sway, m){
+  const b0 = bend(z0, sway), b1 = bend(z1, sway), bl = bend(z1+1.5, sway);
+  return loft(sq(z0, w0, b0), sq(z1, w1, b1), n => tone(n, m))
+       + loft(sq(z1, w1, b1), sq(z1+1.5, w1+1.5, bl), n => tone(n, { l:m.m, m:m.d, d:m.d }))
+       + ink(pd(sq(z1+1.5, w1+1.5, bl)), 1.1);
+}
+function ballAt(c, r){                                                 // hand-shaded gold sphere
+  const [X, Y] = P(c[0], c[1], c[2]), R = r*1.2247;
+  return `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(R)}" fill="${GOLD.m}"/>`
+    + `<circle cx="${f(X + R*.14)}" cy="${f(Y - R*.18)}" r="${f(R*.86)}" fill="${GOLD.l}"/>`
+    + `<ellipse cx="${f(X)}" cy="${f(Y + R*.1)}" rx="${f(R*.99)}" ry="${f(R*.34)}" fill="none" stroke="${GOLD.d}" stroke-width=".8" opacity=".7"/>`
+    + `<ellipse cx="${f(X)}" cy="${f(Y - R*.42)}" rx="${f(R*.72)}" ry="${f(R*.22)}" fill="none" stroke="${GOLD.d}" stroke-width=".7" opacity=".55"/>`
+    + `<circle cx="${f(X + R*.38)}" cy="${f(Y - R*.48)}" r="${f(R*.16)}" fill="#fff4d6" opacity=".85"/>`
+    + `<circle cx="${f(X)}" cy="${f(Y)}" r="${f(R)}" fill="none" stroke="${INK}" stroke-width="2.2"/>`;
+}
+function swoosh(z, sway, k){                                           // a wind gust line on the +y side
+  const dy = bend(z, sway), pts = [];
+  for (let i = 0; i <= 10; i++){ const u = i/10;
+    pts.push([CX - 4 + Math.sin(u*Math.PI)*4, CY + 47 - u*13 + dy*u, z + Math.sin(u*Math.PI*1.4 + k)*3]); }
+  return `<path d="${pd(pts, false)}" fill="none" stroke="${INK}" stroke-width="2" stroke-linecap="round" opacity="${(.8*k).toFixed(2)}"/>`;
+}
+
+/* ---------- the scene ---------- */
+function scene(st, m){
+  const t = st.t, sway = dyn(st, t), rel = ballRel(st, t), wind = windEnv(st, t);
+  const phi = rel / PEND_L;
+  const off = z => bend(z, sway);
+  const ballC = [BX, BY + off(PIVOT_Z - PEND_L) + rel, PIVOT_Z - PEND_L*Math.cos(phi)];
+  const moving = Math.abs(rel) > .7;
+  const dq = st.quakeAt != null ? t - st.quakeAt : 99;
+  const bumperHot = dq > 0 && dq < 2.2 && Math.abs(rel) > 2.2;
+  let s = '';
+
+  /* ground shadows */
+  const outline = [...sq(0, 32.7, 0), ...sq(93.5, 26.2, off(93.5)), [CX, CY + off(111), 111]];
+  s += castShadow(outline, 0);
+
+  /* podium + tower modules */
+  s += box(CX-34, CY-34, 0, CX+34, CY+34, 6, SLAB, toneI, 1.1);
+  s += moduleBody(6, 22, 30, 31.2, sway, m);
+  s += moduleBody(23.5, 46, 29.7, 30.9, sway, m);
+  s += tx(CX + 31.4, CY + off(13), 13, 'TAIPEI 101', 5);
+
+  /* upper module first (cutaway): the room contents draw over its lower faces */
+  /* upper module, cap, spire + pinnacle dampers */
+  s += moduleBody(78, 92, 22.5, 23.7, sway, m);
+  s += fill(pd(sq(93.5, 26.2, off(93.5))), tone([0,0,1], m)) + ink(pd(sq(93.5, 26.2, off(93.5))), 1);
+  s += rod([CX, CY+off(93.5), 93.5], [CX, CY+off(111), 111], 1.3, METAL, toneI, .9);
+  s += ballAt([CX, CY+off(99), 99], 2.6) + ballAt([CX, CY+off(104.5), 104.5], 2.2);
+  s += rod([CX, CY+off(111), 111], [CX, CY+off(115), 115], .5, METAL, toneI, .7);
+
+  /* damper room: floor, columns, ceiling (open frame so the ball is visible) */
+  s += box(CX-27, CY-27+off(49), 47.5, CX+27, CY+27+off(49), 50.5, SLAB, toneI, 1.1);
+  for (const cxi of [CX-24.5, CX+21.9]) for (const cyi of [CY-24.5, CY+21.9]){
+    const c0 = on(PZ(50.5), rectUV(cxi, cyi+off(50.5), cxi+2.6, cyi+2.6+off(50.5)));
+    const c1 = on(PZ(75.5), rectUV(cxi, cyi+off(75.5), cxi+2.6, cyi+2.6+off(75.5)));
+    s += loft(c0, c1, n => tone(n, SLAB)) + hullInk([...c0, ...c1], 1.1);
+  }
+  s += box(CX-27, CY-27+off(76.7), 75.5, CX+27, CY+27+off(76.7), 78, SLAB, toneI, 1.1);
+
+  /* bumper ring (fixed to the room, aligned to the resting ball) */
+  const rIn = BALL_R + 2.2, rOut = BALL_R + 3.8, zr0 = 60.2, zr1 = 62.0, dr = off(61.1);
+  const ringA = on(PZ(zr0), ellUV(BX, BY+dr, rOut, rOut, 28)), ringB = on(PZ(zr1), ellUV(BX, BY+dr, rOut, rOut, 28));
+  const ringIn = on(PZ(zr1), ellUV(BX, BY+dr, rIn, rIn, 28));
+  const ringCol = bumperHot ? { l:'#f4b829', m:'#d49c1f', d:'#4e4a18' } : RINGM;
+  s += loft(ringA, ringB, n => toneI(n, ringCol));
+  s += `<path d="${pd(ringB)}${pd(ringIn.slice().reverse())}" fill="${ringCol.l}" fill-rule="evenodd"/>`;
+  s += ink(pd(ringB), 1) + ink(pd(ringIn), 1);
+
+  /* cables: 4 drawn of 92, from ceiling anchors to the ball's crown */
+  for (const [ax, ay] of [[-5,-5],[5,-5],[-5,5],[5,5]]){
+    const a = [BX+ax, BY+ay + off(75.5), 75.5];
+    const d = norm(sub(a, ballC)), b = ballC.map((v,i) => v + d[i]*BALL_R*.96);
+    s += rod(a, b, .42, METAL, toneI, .8);
+  }
+
+  /* hydraulic viscous dampers: 4 drawn of 8, floor -> ball waist */
+  for (const [dx2, dy2] of [[11,-7],[11,7],[-7,11],[7,11]]){
+    const a = [CX+dx2, CY+dy2+off(50.5), 50.5];
+    const b = ballC.map((v,i) => v + norm(sub([CX+dx2*.55, CY+dy2*.55+off(59), 59], ballC))[i]*BALL_R*.97);
+    const mid = a.map((v,i) => v + (b[i]-v)*.55);
+    s += rod(a, mid, 1.6, RINGM, toneI, .9) + rod(mid, b, .9, METAL, toneI, .8);
+  }
+
+  /* the ball */
+  s += ballAt(ballC, BALL_R);
+
+  /* bumper ring front rim, in front of the ball */
+  const rimFront = ellUV(BX, BY+dr, rIn, rIn, 28).filter((p, i) => i >= 19 || i <= 9);
+  s += `<path d="${pd(on(PZ(zr1), rimFront), false)}" fill="none" stroke="${INK}" stroke-width="1"/>`;
+
+  /* wind gusts */
+  if (wind > .04 || (dq > 0 && dq < 1.2)) s += swoosh(14, sway, Math.min(1, wind + (dq<1.2?.8:0))) + swoosh(38, sway, Math.min(1, wind*.9)) + swoosh(63, sway, Math.min(1, wind*.8));
+
+  /* labels */
+  const L2 = (p3, dx, dy, txt, onSt) => { s += tag(p3, dx, dy, txt, onSt); };
+  L2(ballC, -130, -10, 'STEEL BALL 660 T', moving);
+  L2([BX+5, BY+5+off(75.5), 75.5], 92, -64, 'CABLES x92', false);
+  L2([CX+11, CY+7+off(54), 54], 108, 66, 'VISCOUS DAMPERS x8', moving);
+  L2([BX, BY+dr+rIn, 61.1], -126, 80, 'BUMPER RING', bumperHot);
+  L2([CX, CY+off(104.5), 104.5], 76, -48, 'PINNACLE TMDS x2', false);
+  return s;
+}
+
+/* ---------- video timeline ---------- */
+const CAPS = [
+  [0,    'TAIPEI 101 - 508 M, IN TYPHOON AND EARTHQUAKE COUNTRY'],
+  [2.6,  'WIND PUSHES THE TOWER - THE 660-TONNE BALL SWINGS THE OTHER WAY'],
+  [9.2,  'SAME WIND, DAMPER LOCKED OFF - ABOUT 40% MORE SWAY'],
+  [12.4, "TUNED TO THE TOWER'S 6.8-SECOND SWAY, IT CANCELS THE MOTION"],
+  [15.2, 'IN A QUAKE, DAMPERS AND A BUMPER RING CAP THE BALL AT 1.5 M'],
+  [18.8, 'RECORD SO FAR: A 1 M SWING, TYPHOON SOUDELOR, 2015'],
+  [23.0, ''],
+];
+const captionAt = t => { let c = CAPS[0][1]; for (const [tc, txt] of CAPS) if (t >= tc) c = txt; return c; };
+
+/* ---------- sound: one fitting voice per weather and damper choice (Web Audio, all synthesized) ---------- */
+const SFX = (() => {
+  let ac = null, master = null, bed = null;
+  function ctx(){
+    if (window.__quiet) return null;
+    if (!ac){
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ac = new AC();
+      master = ac.createGain(); master.gain.value = .6; master.connect(ac.destination);
+    }
+    if (ac.state === 'suspended') ac.resume();
+    return ac;
+  }
+  function noiseBuf(sec){
+    const a = ctx(), n = Math.floor(a.sampleRate * sec), b = a.createBuffer(1, n, a.sampleRate), d = b.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < n; i++){ const w = Math.random()*2-1; last = (last + .03*w)/1.03; d[i] = w*.4 + last*2.4; }
+    return b;
+  }
+  function hardStop(b){ if (!b) return; try{ b.src.stop(); b.lfo.stop(); }catch(e){} }
+  function fadeOut(b, tc){
+    if (!b || !ac) return; const t = ac.currentTime;
+    b.lfoG.gain.setTargetAtTime(0, t, .3);
+    b.g.gain.setTargetAtTime(.0001, t, tc == null ? .8 : tc);
+    setTimeout(() => hardStop(b), 5000);
+  }
+  /* pitch + loudness for the current wind condition: the slider r is the wind frequency.
+     Low r = slow deep moan, r = 1 (resonance) = full howl, high r = thin fast whistle. */
+  function voice(r){
+    const prox = Math.exp(-Math.pow((r-1)/.28, 2));
+    return {
+      body:    170 + 520*r,
+      whistle: 620 + 1500*r,
+      wg:      .015 + .10*Math.max(0, r-.8),
+      gust:    1.1 + 2.4*r,
+      depth:   .30 + .45*prox,
+      level:   .28 + .72*prox
+    };
+  }
+  function typhoon(r){
+    const a = ctx(); if (!a) return;
+    if (bed){ const old = bed; bed = null; hardStop(old); }
+    const src = a.createBufferSource(); src.buffer = noiseBuf(3); src.loop = true;
+    const bp1 = a.createBiquadFilter(); bp1.type = 'bandpass'; bp1.Q.value = 1.0;
+    const bp2 = a.createBiquadFilter(); bp2.type = 'bandpass'; bp2.Q.value = 7;
+    const g2 = a.createGain();
+    const g = a.createGain();
+    const lfo = a.createOscillator(); lfo.type = 'sine';
+    const lfoG = a.createGain();
+    const v = voice(r);
+    bp1.frequency.value = v.body; bp2.frequency.value = v.whistle; g2.gain.value = v.wg;
+    lfo.frequency.value = v.gust; lfoG.gain.value = 0;
+    src.connect(bp1); bp1.connect(g); src.connect(bp2); bp2.connect(g2); g2.connect(g);
+    lfo.connect(lfoG); lfoG.connect(g.gain); g.connect(master);
+    const t = a.currentTime;
+    g.gain.setValueAtTime(.0001, t);
+    g.gain.exponentialRampToValueAtTime(.30*v.level + .02, t + .9);          // violent swell
+    lfoG.gain.setTargetAtTime(.30*v.level*v.depth, t + .9, .25);              // gusts join in
+    src.start(); lfo.start();
+    bed = { src, bp1, bp2, g2, g, lfo, lfoG, base:.30 };
+  }
+  /* follow slider moves while the wind blows */
+  function tune(r){
+    if (!bed || !ac) return;
+    const v = voice(r), t = ac.currentTime;
+    bed.bp1.frequency.setTargetAtTime(v.body, t, .08);
+    bed.bp2.frequency.setTargetAtTime(v.whistle, t, .08);
+    bed.g2.gain.setTargetAtTime(v.wg, t, .12);
+    bed.lfo.frequency.setTargetAtTime(v.gust, t, .12);
+    bed.g.gain.setTargetAtTime(bed.base*v.level + .02, t, .12);
+    bed.lfoG.gain.setTargetAtTime(bed.base*v.level*v.depth, t, .15);
+  }
+  function calm(){ const b = bed; bed = null; fadeOut(b, .9); }
+  function stop(){ const b = bed; bed = null; hardStop(b); }
+  /* one percussive voice: a noise burst plus a pitched ping */
+  function hit(f, dur, vol, type, Q){
+    const a = ctx(); if (!a) return;
+    const t = a.currentTime;
+    const n = a.createBufferSource(); n.buffer = noiseBuf(.4);
+    const bp = a.createBiquadFilter(); bp.type = type || 'bandpass'; bp.frequency.value = f; bp.Q.value = Q || 1.2;
+    const g = a.createGain();
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    n.connect(bp); bp.connect(g); g.connect(master);
+    n.start(t); n.stop(t + dur + .05);
+  }
+  function tone(f, dur, vol, type, slide){
+    const a = ctx(); if (!a) return;
+    const t = a.currentTime;
+    const o = a.createOscillator(); o.type = type || 'sine'; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur*.8);
+    const g = a.createGain();
+    g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .02);
+    g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t + dur + .05);
+  }
+  return {
+    typhoon, tune, calm, stop,
+    quake(){ hit(70, 2.2, .5, 'lowpass'); tone(46, 2.0, .35, 'sine', 30); tone(92, .5, .12, 'triangle'); },
+    lock(){   hit(240, .30, .30); tone(130, .22, .22, 'square', 70); },
+    unlock(){ hit(520, .18, .20); tone(300, .16, .16, 'square', 480); },
+    optimal(){ tone(392, .5, .18); setTimeout(() => tone(523, .7, .18), 90); setTimeout(() => tone(659, .9, .16), 180); },
+    detune(){ tone(440, .6, .18); setTimeout(() => tone(466, .8, .16), 110); },
+    tooLittle(){ hit(1500, 1.6, .22, 'bandpass', 9); tone(1560, 1.4, .10, 'sine'); },
+    tooMuch(){ hit(180, .45, .30, 'lowpass'); tone(110, .4, .18, 'triangle', 70); },
+    reset(){ hit(700, .12, .16); tone(520, .1, .10, 'triangle'); },
+    state(){ return { ac: ac ? ac.state : 'none', bed: !!bed, freq: bed ? Math.round(bed.bp1.frequency.value) : 0, gain: bed ? +bed.g.gain.value.toFixed(3) : 0 }; }
+  };
+})();
+window.__diag = () => ({ errors: document.documentElement.dataset.errors || '', sfx: SFX.state() });
+
+let ui;
+const curR = () => (window.TMDLIVE ? TMDLIVE.P().r : 1);
+ui = mountFigure({
+  fig:'02', title:'Taipei 101 tuned mass damper', hint:'press Typhoon wind and watch the ball fight back',
+  idea:'A pendulum tuned to the tower\u2019s own 6.8-second sway always swings the opposite way \u2014 its push cancels up to 40% of the wind\u2019s motion.',
+  size:[84, 84, 120], palette:'mint',
+  state:{ t:0, windAt:null, windOffAt:null, quakeAt:null, umTarget:0, umFrom:0, umAt:null, video:false },
+  scene,
+  readout: st => st.windAt != null && st.windOffAt == null
+      ? (umix(st, st.t) > .5 ? 'damper locked off - same wind, bigger sway' : 'typhoon wind - the ball swings the other way')
+      : 'calm - press Typhoon wind',
+  stats: st => [
+    { label:'Top accel · TMD on', value:'4.4 cm/s²', small:true },
+    { label:'Top accel · no TMD', value:'7.4 cm/s²', small:true },
+  ],
+  buttons:[
+    { label:'Typhoon wind', onClick:(st, ui2) => {
+        if (st.windAt != null && st.windOffAt == null) return ui2.flash('already blowing - try Quake jolt');
+        st.windAt = st.t; st.windOffAt = null; kick(ui2); SFX.typhoon(curR());
+        ui2.flash('typhoon wind - watch the ball swing against the tower'); } },
+    { label:'Quake jolt', onClick:(st, ui2) => { st.quakeAt = st.t; kick(ui2); SFX.quake();
+        ui2.flash('jolt - the bumper ring caps the swing at 1.5 m'); } },
+    { label:'Damper', choices: st => [
+        { label:'Tuned mass ON', current: !(st.umTarget > .5), onClick:(st, ui2) => setUm(st, ui2, 0) },
+        { label:'Locked OFF (compare)', current: st.umTarget > .5, onClick:(st, ui2) => setUm(st, ui2, 1) } ] },
+    { label:'Calm', onClick:(st, ui2) => {
+        if (st.windOffAt != null || st.windAt == null) return ui2.flash('already calm');
+        st.windOffAt = st.t; kick(ui2); SFX.calm(); } },
+  ],
+  buttonsLabel:'Weather',
+  params:(st, q) => {
+    if (q.get('wind') === '1'){ st.windAt = 0; }
+    if (q.get('damped') === '0'){ st.umTarget = 1; }
+    if (q.get('quake') === '1'){ st.quakeAt = .5; }
+    if (q.has('t') || q.get('video') === '1'){
+      st.video = true; window.__quiet = true; st.t = (+(q.get('t') || 0))/1000;
+      st.windAt = 2.6; st.windOffAt = 19.5; st.quakeAt = 15.2;
+      document.documentElement.classList.add('video');
+      const stl = document.createElement('style');
+      stl.textContent = 'html.video .controls,html.video .actions,html.video .made-with,html.video #srcnote,html.video header span{display:none}html.video #fig{max-width:660px}html.video body{padding-top:10px}'
+        + '#cap{position:absolute;left:0;right:0;bottom:-6px;text-align:center;z-index:4;pointer-events:none}'
+        + '#cap span{display:inline-block;font:700 13px ui-monospace,Menlo,monospace;letter-spacing:.08em;background:var(--paper);border:1.5px solid var(--ink);border-radius:8px;padding:5px 12px;box-shadow:2px 2px 0 var(--ink)}';
+      document.head.appendChild(stl);
+      const cap = document.createElement('div'); cap.id = 'cap'; cap.innerHTML = '<span></span>';
+      document.querySelector('.stage').appendChild(cap);
+    }
+  },
+});
+function setUm(st, ui2, v){ st.umFrom = umix(st, st.t); st.umTarget = v; st.umAt = st.t; kick(ui2); v ? SFX.lock() : SFX.unlock();
+  ui2.flash(v ? 'damper locked - the tower takes the full wind' : 'damper free - the ball fights the sway'); }
+function kick(ui2){ if (ui2._loop) return; ui2._loop = true;
+  ui2.animate(dt => { ui2.st.t += dt; SFX.tune(curR());
+    const quiet = (ui2.st.windAt == null || (ui2.st.windOffAt != null && ui2.st.t > ui2.st.windOffAt + 3))
+      && (ui2.st.quakeAt == null || ui2.st.t > ui2.st.quakeAt + 4.5)
+      && Math.abs(umix(ui2.st, ui2.st.t) - (ui2.st.umTarget||0)) < .01;
+    if (quiet){ ui2._loop = false; SFX.stop(); return false; } return true; }); }
+
+/* sources + caption wiring */
+(function(){
+  const src = document.createElement('div'); src.id = 'srcnote';
+  src.style.cssText = 'width:100%;max-width:760px;margin-top:14px;border-top:1px solid var(--rule);padding-top:10px;font-size:11px;line-height:1.7;color:var(--muted);letter-spacing:.02em';
+  src.innerHTML = 'TAIPEI 101 TMD - 660 t, 5.5 m gold steel sphere (41 plates), 92 cables, 8 viscous dampers, 150 cm bumper limit, floors 87-92. Motion here is sped up and exaggerated. Sources: '
+    + '<a style="color:var(--muted)" href="https://www.taipei-101.com.tw/en/observatory/feature/damper">taipei-101.com.tw</a> · '
+    + '<a style="color:var(--muted)" href="https://www.guinnessworldrecords.com/world-records/774616-largest-tuned-mass-damper">Guinness (Soudelor 2015, 1 m)</a> · '
+    + '<a style="color:var(--muted)" href="https://doi.org/10.3319/tao.2012.09.17.01(t)">Chen et al. 2013 (0.15 Hz)</a> · '
+    + '<a style="color:var(--muted)" href="https://www.ntuce-newsletter.tw/edm/vol.21/101damper-1.html">NTU CE (7.4 cm/s², -40%)</a> · '
+    + '<a style="color:var(--muted)" href="https://www.enr.com/articles/37144-megastructure-supports-taipei-s-508-meter-megatower">ENR (structure)</a>';
+  document.body.appendChild(src);
+  if (ui.st.video){
+    const capEl = document.querySelector('#cap span');
+    const r0 = ui.render; ui.render = () => { r0(); capEl.parentElement.style.display = captionAt(ui.st.t) ? '' : 'none'; capEl.textContent = captionAt(ui.st.t); };
+    window.__setT = ms => { ui.st.t = ms/1000; ui.render(); };
+    ui.render();
+  }
+})();
+</script><script>/* Two-mass tower + TMD, harmonic forcing. r = w/ws, f = wd/ws, mu = m/M. Returns complex X/(F0/k) and relative Y-X. */
+const TMD = (function(){
+  const cx = (a,b)=>({a,b}), add=(p,q)=>cx(p.a+q.a,p.b+q.b), mul=(p,q)=>cx(p.a*q.a-p.b*q.b,p.a*q.b+p.b*q.a),
+        div=(p,q)=>{const d=q.a*q.a+q.b*q.b;return cx((p.a*q.a+p.b*q.b)/d,(p.b*q.a-p.a*q.b)/d);}, abs=p=>Math.hypot(p.a,p.b), arg=p=>Math.atan2(p.b,p.a);
+  function resp(r,P){            // P={mu,f,zd,zs}; mu=0 -> no damper
+    const {mu,f,zd,zs}=P;
+    const D0 = cx(1-r*r, 2*zs*r);
+    let X;
+    if (mu<=0) X = div(cx(1,0), D0);
+    else {
+      const num = mul(cx(mu*r*r,0), cx(f*f, 2*zd*f*r));
+      const den = cx(r*r-f*f, -2*zd*f*r);
+      X = div(cx(1,0), add(D0, div(num,den)));
+    }
+    let rel = cx(0,0);
+    if (mu>0) rel = mul(X, div(cx(r*r,0), cx(f*f-r*r, 2*zd*f*r)));
+    return {X, rel, A:abs(X), phi:arg(X), R:abs(rel), phiR:arg(rel)};
+  }
+  const opt = mu => ({f:1/(1+mu), zd:Math.sqrt(3*mu/(8*Math.pow(1+mu,3)))});
+  function peak(P, r0=0.5, r1=1.6, n=1100){let m=0,rm=r0;for(let i=0;i<=n;i++){const r=r0+(r1-r0)*i/n,a=resp(r,P).A;if(a>m){m=a;rm=r;}}return {A:m,r:rm};}
+  return {resp,opt,peak};
+})();
+
+</script>
+<style>
+#mathp{width:100%;max-width:760px;margin-top:22px;border-top:2px solid var(--ink);padding-top:14px;color:var(--ink)}
+#mathp h2{font-size:15px;letter-spacing:.1em;text-transform:uppercase;margin:0 0 6px}
+#mathp p,#mathp li{font-size:12px;line-height:1.6}
+#mathp .eq{background:#fffaf0;border:1.5px solid var(--ink);border-radius:8px;box-shadow:2px 2px 0 var(--ink);padding:8px 12px;margin:8px 0;overflow-x:auto;font-size:17px;text-align:center}
+#mathp .sym{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:11.5px;margin:6px 0 10px}
+#mathp .sym b{font-family:"STIX Two Math","Cambria Math",serif;font-weight:400;font-size:14px;text-align:right}
+#mathp .tag{font-size:9.5px;letter-spacing:.06em;text-transform:uppercase;border:1px solid var(--ink);border-radius:5px;padding:0 4px;margin-left:6px;vertical-align:1px}
+#mathp .tag.src{background:#bfe6c8}#mathp .tag.est{background:#ffe08a}
+.sl{display:grid;grid-template-columns:150px 1fr 70px;align-items:center;gap:8px;margin:6px 0;font-size:12px}
+.sl input{width:100%;accent-color:#d69e26}
+.sl output{font-weight:800;text-align:right;font-variant-numeric:tabular-nums}
+#mbtns{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+#mbtns button{font:700 11px ui-monospace,Menlo,monospace;letter-spacing:.06em;text-transform:uppercase;background:#fff4d6;border:1.5px solid var(--ink);border-radius:8px;padding:6px 10px;box-shadow:2px 2px 0 var(--ink);cursor:pointer;color:var(--ink)}
+#mbtns button:active{transform:translate(1px,1px);box-shadow:1px 1px 0 var(--ink)}
+#mplot{width:100%;height:auto;background:#fffaf0;border:1.5px solid var(--ink);border-radius:8px;display:block}
+#mread{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:10px 0}
+#mread>div{border:1.5px solid var(--ink);border-radius:8px;padding:6px 9px;background:#fff}
+#mread .v{font-size:20px;font-weight:800}#mread .l{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+html.video #mathp{display:none}
+</style>
+<section id="mathp">
+<h2>The math: a tower and its damper</h2>
+<p>Model the tower's first sway mode as one mass <i>M</i> on a spring <i>k</i> with a little built-in damping <i>c</i>. Hang the damper (mass <i>m</i>, spring <i>k<sub>d</sub></i>, dashpot <i>c<sub>d</sub></i>) from it. Wind pushes with force <i>F</i><sub>0</sub>cos&nbsp;&omega;<i>t</i>. <i>x</i> is the tower's sway, <i>y</i> the damper mass's motion.</p>
+<div class="eq"><math display="block"><mtable columnalign="right left">
+<mtr><mtd><mi>M</mi><mover><mi>x</mi><mo>¨</mo></mover><mo>+</mo><mi>c</mi><mover><mi>x</mi><mo>˙</mo></mover><mo>+</mo><mi>k</mi><mi>x</mi><mo>+</mo><msub><mi>c</mi><mi>d</mi></msub><mo>(</mo><mover><mi>x</mi><mo>˙</mo></mover><mo>−</mo><mover><mi>y</mi><mo>˙</mo></mover><mo>)</mo><mo>+</mo><msub><mi>k</mi><mi>d</mi></msub><mo>(</mo><mi>x</mi><mo>−</mo><mi>y</mi><mo>)</mo></mtd><mtd><mo>=</mo><msub><mi>F</mi><mn>0</mn></msub><mi>cos</mi><mi>ω</mi><mi>t</mi></mtd></mtr>
+<mtr><mtd><mi>m</mi><mover><mi>y</mi><mo>¨</mo></mover><mo>+</mo><msub><mi>c</mi><mi>d</mi></msub><mo>(</mo><mover><mi>y</mi><mo>˙</mo></mover><mo>−</mo><mover><mi>x</mi><mo>˙</mo></mover><mo>)</mo><mo>+</mo><msub><mi>k</mi><mi>d</mi></msub><mo>(</mo><mi>y</mi><mo>−</mo><mi>x</mi><mo>)</mo></mtd><mtd><mo>=</mo><mn>0</mn></mtd></mtr></mtable></math></div>
+<p>Solve for steady sway at the wind frequency. Divide by <i>F</i><sub>0</sub>/<i>k</i> (the sway if the wind pushed <i>slowly</i>) to get the <b>amplification</b> of the tower:</p>
+<div class="eq"><math display="block"><mfrac><mi>X</mi><mrow><msub><mi>F</mi><mn>0</mn></msub><mo>/</mo><mi>k</mi></mrow></mfrac><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>−</mo><msup><mi>r</mi><mn>2</mn></msup><mo>+</mo><mn>2</mn><mi>i</mi><msub><mi>ζ</mi><mi>s</mi></msub><mi>r</mi><mo>+</mo><mfrac><mrow><mi>μ</mi><msup><mi>r</mi><mn>2</mn></msup><mo>(</mo><msup><mi>f</mi><mn>2</mn></msup><mo>+</mo><mn>2</mn><mi>i</mi><msub><mi>ζ</mi><mi>d</mi></msub><mi>f</mi><mi>r</mi><mo>)</mo></mrow><mrow><msup><mi>r</mi><mn>2</mn></msup><mo>−</mo><msup><mi>f</mi><mn>2</mn></msup><mo>−</mo><mn>2</mn><mi>i</mi><msub><mi>ζ</mi><mi>d</mi></msub><mi>f</mi><mi>r</mi></mrow></mfrac></mrow></mfrac></math></div>
+<div class="sym">
+<b>r = ω/ω<sub>s</sub></b><span>wind frequency ÷ tower's natural frequency (r = 1 is resonance)</span>
+<b>μ = m/M</b><span>damper mass ÷ tower's effective mass</span>
+<b>f = ω<sub>d</sub>/ω<sub>s</sub></b><span>damper's own natural frequency ÷ tower's (the "tuning")</span>
+<b>ζ<sub>d</sub></b><span>damper damping ratio, c<sub>d</sub> / (2mω<sub>d</sub>): how strongly the dashpots resist</span>
+<b>ζ<sub>s</sub></b><span>tower's own damping ratio, c / (2Mω<sub>s</sub>)</span>
+</div>
+<p>Den Hartog's classic rule for the best damper (undamped tower, fixed-point method):</p>
+<div class="eq"><math display="block"><msub><mi>f</mi><mi>opt</mi></msub><mo>=</mo><mfrac><mn>1</mn><mrow><mn>1</mn><mo>+</mo><mi>μ</mi></mrow></mfrac><mo>,</mo><mspace width="2em"></mspace><msub><mi>ζ</mi><mrow><mi>d</mi><mo>,</mo><mi>opt</mi></mrow></msub><mo>=</mo><msqrt><mfrac><mrow><mn>3</mn><mi>μ</mi></mrow><mrow><mn>8</mn><msup><mrow><mo>(</mo><mn>1</mn><mo>+</mo><mi>μ</mi><mo>)</mo></mrow><mn>3</mn></msup></mrow></mfrac></msqrt></math></div>
+<h2 style="margin-top:16px">Play with the coefficients</h2>
+<p>Move a slider: the curve and the animated tower above both follow the same equation. Wind starts automatically.</p>
+<div id="mbtns"></div>
+<div id="msliders"></div>
+<canvas id="mplot" width="1520" height="560"></canvas>
+<div id="mread"></div>
+<p id="mnote"></p>
+<p style="color:var(--muted)">Sources: Den Hartog, <i>Mechanical Vibrations</i> (1956) - optimal f and ζ<sub>d</sub> formulas as restated at <a style="color:var(--muted)" href="https://novasolver.jp/en/tools/tuned-mass-damper.html">novasolver.jp</a>; two-mass response equation derived here and checked against a direct time-domain simulation (matches to 4 digits). Tower period 6.8 s (0.15 Hz) from Chen et al. 2013 (link below). <b>Simplifications:</b> one sway mode, linear parts, a single steady sine wind. Real typhoon wind is random, so the 40% cut quoted below (NTU CE) is lower than the single-frequency resonance numbers shown here. Building effective mass, μ, tower damping and damper damping are illustrative, not published Taipei 101 values. The animation runs faster than real time, and the ball's travel is capped on screen.</p>
+</section>
+<script>
+(function(){
+const g=9.81, Tt=6.8, SC=0.32, DEF=(()=>{const o=TMD.opt(.008);return {mu:.8,f:o.f,zd:o.zd*100,zs:1,r:1};})();
+const S={...DEF};
+const defs=[
+ ['mu','Mass ratio μ',0.1,5,0.05,'%','est','660 t is sourced; the tower effective mass is not, so 0.8% is illustrative'],
+ ['f','Tuning f',0.7,1.3,0.005,'','est','Default = Den Hartog optimum for this μ'],
+ ['zd','Damper damping ζd',0,30,0.1,'%','est','Default = Den Hartog optimum for this μ'],
+ ['zs','Tower damping ζs',0.2,3,0.1,'%','est','Typical tall-building value, assumed'],
+ ['r','Wind freq. r = ω/ωs',0.5,1.5,0.01,'','src','r = 1 means wind at the tower period 6.8 s (Chen et al. 2013)']];
+const box=document.getElementById('msliders'), els={};
+defs.forEach(([k,lab,mn,mx,st,u,tag,tip])=>{
+  const d=document.createElement('div'); d.className='sl'; d.title=tip;
+  d.innerHTML=`<label>${lab}<span class="tag ${tag}">${tag==='src'?'sourced':'assumed'}</span></label><input type="range" min="${mn}" max="${mx}" step="${st}" value="${S[k]}"><output></output>`;
+  box.appendChild(d); els[k]={inp:d.querySelector('input'),out:d.querySelector('output'),u};
+  els[k].inp.addEventListener('input',()=>{S[k]=+els[k].inp.value; if(k==='mu')autoOpt&&setOpt(); if(k==='r')SFX.tune(S.r); upd(true);});
+});
+let autoOpt=false;
+function P(){return {mu:S.mu/100,f:S.f,zd:S.zd/100,zs:S.zs/100};}
+function setOpt(){const o=TMD.opt(S.mu/100);S.f=Math.round(o.f*1000)/1000;S.zd=Math.round(o.zd*1000)/10;sync();}
+function sync(){for(const k in els){els[k].inp.value=S[k];}}
+const bt=document.getElementById('mbtns');
+[['Den Hartog optimal',()=>{setOpt();autoOpt=true;}],['Detune the damper',()=>{setOpt();autoOpt=false;S.f=0.85;}],['Too little damping',()=>{setOpt();autoOpt=false;S.zd=0.5;}],['Too much damping',()=>{setOpt();autoOpt=false;S.zd=25;}],['Reset',()=>{Object.assign(S,DEF);autoOpt=false;}]].forEach(([l,fn])=>{
+  const b=document.createElement('button');b.textContent=l;b.onclick=()=>{fn();sync();upd(true);const snd={'Den Hartog optimal':'optimal','Detune the damper':'detune','Too little damping':'tooLittle','Too much damping':'tooMuch','Reset':'reset'}[l];if(snd)SFX[snd]();};bt.appendChild(b);});
+const cv=document.getElementById('mplot'),cx=cv.getContext('2d');
+function plot(){
+  const W=cv.width,H=cv.height,L=90,R=30,T=30,B=70,pw=W-L-R,ph=H-T-B,p=P(),p0={...p,mu:0};
+  const r0=.5,r1=1.5,N=500;let ys=[],y0=[],mx=0;
+  for(let i=0;i<=N;i++){const r=r0+(r1-r0)*i/N;const a=TMD.resp(r,p).A,b=TMD.resp(r,p0).A;ys.push(a);y0.push(b);mx=Math.max(mx,a,b);}
+  const ymax=Math.max(10,Math.ceil(mx/10)*10);
+  const X=r=>L+(r-r0)/(r1-r0)*pw, Y=v=>T+ph-(Math.min(v,ymax)/ymax)*ph;
+  cx.clearRect(0,0,W,H);cx.fillStyle='#fffaf0';cx.fillRect(0,0,W,H);
+  cx.strokeStyle='#ddd6c8';cx.lineWidth=2;cx.fillStyle='#857d6e';cx.font='24px ui-monospace,Menlo,monospace';cx.textAlign='right';
+  for(let i=0;i<=4;i++){const v=ymax*i/4,y=Y(v);cx.beginPath();cx.moveTo(L,y);cx.lineTo(W-R,y);cx.stroke();cx.fillText(v.toFixed(0),L-10,y+8);}
+  cx.textAlign='center';for(let r=.5;r<=1.501;r+=.25){cx.fillText(r.toFixed(2),X(r),H-B+30);}
+  cx.fillStyle='#231e16';cx.fillText('wind frequency ÷ tower frequency (r)',L+pw/2,H-12);
+  cx.save();cx.translate(24,T+ph/2);cx.rotate(-Math.PI/2);cx.fillText('sway amplification |X|/(F₀/k)',0,0);cx.restore();
+  const line=(a,col,w,dash)=>{cx.beginPath();a.forEach((v,i)=>{const x=X(r0+(r1-r0)*i/N),y=Y(v);i?cx.lineTo(x,y):cx.moveTo(x,y);});cx.strokeStyle=col;cx.lineWidth=w;cx.setLineDash(dash||[]);cx.stroke();cx.setLineDash([]);};
+  line(y0,'#857d6e',4,[12,8]);line(ys,'#d69e26',6);
+  const xr=X(S.r);cx.strokeStyle='#231e16';cx.lineWidth=3;cx.beginPath();cx.moveTo(xr,T);cx.lineTo(xr,T+ph);cx.stroke();
+  const a=TMD.resp(S.r,p).A;cx.fillStyle='#231e16';cx.beginPath();cx.arc(xr,Y(a),9,0,7);cx.fill();
+  cx.textAlign='left';cx.font='bold 24px ui-monospace,Menlo,monospace';cx.fillStyle='#857d6e';cx.fillText('- - no damper',L+14,T+28);cx.fillStyle='#b27c10';cx.fillText('—— with damper',L+14,T+58);
+  if(ys.some(v=>v>ymax)||y0.some(v=>v>ymax)){}
+}
+function upd(startWind){
+  for(const k in els){const v=S[k];els[k].out.textContent=(k==='f'||k==='r')?v.toFixed(k==='f'?3:2):v.toFixed(1)+els[k].u;}
+  const p=P(),pk=TMD.peak(p),pk0=TMD.peak({...p,mu:0}),q=TMD.resp(S.r,p),q0=TMD.resp(S.r,{...p,mu:0});
+  const red=1-pk.A/pk0.A, Td=Tt/S.f, Ld=g*Td*Td/(4*Math.PI*Math.PI);
+  document.getElementById('mread').innerHTML=
+   `<div><div class="v">${pk0.A.toFixed(1)}</div><div class="l">peak amplification, no damper</div></div>`+
+   `<div><div class="v">${pk.A.toFixed(1)}</div><div class="l">peak, with damper (at r=${pk.r.toFixed(2)})</div></div>`+
+   `<div><div class="v">${(red*100).toFixed(0)}%</div><div class="l">peak reduction</div></div>`+
+   `<div><div class="v">${q.A.toFixed(1)} vs ${q0.A.toFixed(1)}</div><div class="l">at your wind r=${S.r.toFixed(2)} (wind period ${(Tt/S.r).toFixed(1)} s)</div></div>`+
+   `<div><div class="v">${(q.R/Math.max(q.A,1e-9)).toFixed(1)}×</div><div class="l">damper stroke ÷ tower sway</div></div>`+
+   `<div><div class="v">${Ld.toFixed(1)} m</div><div class="l">pendulum length for that tuning (g·T²/4π²)</div></div>`;
+  const o=TMD.opt(p.mu);
+  document.getElementById('mnote').innerHTML=`For μ = ${S.mu.toFixed(2)}% Den Hartog gives f = ${o.f.toFixed(3)} and ζ<sub>d</sub> = ${(o.zd*100).toFixed(1)}%. Yours: f = ${S.f.toFixed(3)}, ζ<sub>d</sub> = ${S.zd.toFixed(1)}%. `+(Math.abs(S.f-o.f)>.05?'The damper is detuned: one tall peak comes back.':(S.zd<o.zd*100*.5?'Too little damping: two sharp peaks.':(S.zd>o.zd*100*2?'Too much damping: the damper mass barely moves, so it stops helping.':'Close to optimal: the peak is cut and flattened.')));
+  plot();
+  if(startWind&&ui){const st=ui.st;if(st.windAt==null||st.windOffAt!=null){st.windAt=st.t;st.windOffAt=null;kick(ui);SFX.typhoon(S.r);}else kick(ui);}
+}
+/* hook the animation into the same equation */
+window.TMDLIVE={P:()=>({...P(),r:S.r})};
+const OMv=OM;
+if(!ui.st.video){window.dyn=function(st,t){let v=0;
+  if(st.windAt!=null){const w=windEnv(st,t),um=umix(st,t),p=P(),th=OMv*S.r*(t-st.windAt);
+    const a=TMD.resp(S.r,p),b=TMD.resp(S.r,{...p,mu:0});
+    const re=(1-um)*a.A*Math.sin(th+a.phi)+um*b.A*Math.sin(th+b.phi);
+    v+=w*Math.sign(re)*Math.min(26,SC*Math.abs(re));}
+  if(st.quakeAt!=null&&t>=st.quakeAt){const dq=t-st.quakeAt;if(dq<4.5)v+=8*Math.exp(-1.6*dq)*Math.sin(2.6*OMv*dq);}
+  return v;};
+ window.ballRel=function(st,t){let v=0;
+  if(st.windAt!=null){const w=windEnv(st,t),um=umix(st,t),p=P(),th=OMv*S.r*(t-st.windAt),a=TMD.resp(S.r,p);
+    const x=SC*a.R*Math.sin(th+a.phiR);v=(1-um)*w*14*Math.tanh(x/14);}
+  if(st.quakeAt!=null&&t>=st.quakeAt){const dq=t-st.quakeAt;if(dq<4.5)v-=(1-umix(st,t))*1.45*8*Math.exp(-1.6*Math.max(0,dq-LAG))*Math.sin(2.6*OMv*Math.max(0,dq-LAG));}
+  return v;};}
+sync();upd(false);
+const sn=document.getElementById('srcnote');if(sn)document.body.insertBefore(document.getElementById('mathp'),sn);
+})();
+</script>
+</body></html>

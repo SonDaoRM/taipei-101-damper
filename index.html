@@ -28,7 +28,7 @@ html[data-theme="dark"] #sondaThemeBtn{background:#2a2823;color:#ece6d6;border-c
 
 <script>
 /* theme before first paint: no flash of the wrong palette */
-(function(){try{var t=localStorage.getItem('sonda-theme');if(t==='dark'){document.documentElement.setAttribute('data-theme','dark');}}catch(e){}})();
+(function(){try{var k='fourier-theme',t=localStorage.getItem(k);if(t!=='dark'&&t!=='light'){var o=localStorage.getItem('sonda-theme');if(o==='dark'||o==='light'){t=o;localStorage.setItem(k,o);}}if(t==='dark'){document.documentElement.setAttribute('data-theme','dark');}}catch(e){}})();
 </script>
 </head><body>
 <script>
@@ -956,7 +956,7 @@ window.onThemeChange=function(){try{plot();}catch(e){}window.sondaSvgTheme&&wind
 
 <script>
 (function(){
-  var KEY='sonda-theme', root=document.documentElement;
+  var KEY='fourier-theme', root=document.documentElement;
   function isDark(){return root.getAttribute('data-theme')==='dark';}
   var MAP={
     '#111':'#e9ecf2','#000':'#e9ecf2','#1a1a1a':'#e9ecf2','#222':'#e0e5ee','#333':'#d3dae5','#444':'#c6cdda',
